@@ -10,6 +10,7 @@ remote.py — 遠端瀏覽器：手機遙控伺服器上的 Chromium（點擊／
     manifest.json       所有請求清單（含沒存檔的 POST 等）與對應檔案
     structure.txt       raw/ 檔案樹
 """
+import base64
 import hashlib
 import json
 import os
@@ -45,6 +46,7 @@ class RemoteSession:
         self.page = self.ctx = None
         self.index, self.events, self.bytes, self.full = [], [], 0, False
         self.t0 = self.last_in = time.time()
+        self.last_frame, self.snap_err = 0, False
 
     # ---------- recording ----------
     def local(self, url, is_doc):
@@ -107,6 +109,7 @@ class RemoteSession:
     def attach(self, page):
         self.page = page  # 新分頁／彈出視窗會成為目前操作的分頁
         page.on("load", lambda: self.snapshot(page))
+        self.start_cast(page)
 
         def nav(frame):
             if frame == page.main_frame:
@@ -122,13 +125,36 @@ class RemoteSession:
             if alive:
                 self.page = alive[-1]
 
+    def start_cast(self, page):
+        """用 CDP screencast 讓瀏覽器主動推送畫面（比反覆截圖穩，重的遊戲頁面也行）"""
+        try:
+            cdp = self.ctx.new_cdp_session(page)
+
+            def on_frame(p):
+                try:
+                    if page is self.page and self.frame_cb:
+                        self.last_frame = time.time()
+                        self.frame_cb(base64.b64decode(p["data"]))
+                    cdp.send("Page.screencastFrameAck", {"sessionId": p["sessionId"]})
+                except Exception:
+                    pass
+            cdp.on("Page.screencastFrame", on_frame)
+            cdp.send("Page.startScreencast", {"format": "jpeg", "quality": 55, "maxWidth": self.vw,
+                                              "maxHeight": self.vh, "everyNthFrame": 1})
+        except Exception as e:
+            self.log(f"⚠ 即時畫面串流啟動失敗，改用截圖 ({type(e).__name__})")
+
     def snap(self):
+        """備援：長時間沒收到串流畫面時，主動截一張"""
         if not self.frame_cb:
             return
         try:
-            self.frame_cb(self.page.screenshot(type="jpeg", quality=55, timeout=3000))
-        except Exception:
-            pass
+            self.frame_cb(self.page.screenshot(type="jpeg", quality=55, timeout=8000))
+            self.last_frame = time.time()
+        except Exception as e:
+            if not self.snap_err:
+                self.snap_err = True
+                self.log(f"⚠ 截圖失敗：{str(e).splitlines()[0][:120]}")
 
     def goto(self, url):
         url = (url or "").strip()
@@ -205,7 +231,7 @@ class RemoteSession:
                         self.page.wait_for_timeout(100)  # 同時讓 Playwright 處理回應事件
                 except Exception as e:
                     self.log(f"⚠ 操作失敗 ({type(e).__name__})")
-                if time.time() - last > 0.3:
+                if time.time() - self.last_frame > 2 and time.time() - last > 2:
                     self.snap()
                     last = time.time()
             for p in list(self.ctx.pages):
