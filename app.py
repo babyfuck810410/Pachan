@@ -72,7 +72,7 @@ def run_job(job, cfg):
             c = Cloner(cfg["url"], out, cfg["depth"], cfg["max_pages"], 0.05 if cfg["game"] else 0.3, cfg["external"],
                        cfg["render"], cfg["strip"], lambda m: job["log"].append(m),
                        job["stop"], validator=public_url,
-                       game=cfg["game"], game_wait=cfg["wait"])
+                       game=cfg["game"], game_wait=cfg["wait"], login=cfg["login"])
             c.run()
             z = os.path.join(out, c.host.replace(":", "_") + ".zip")
             final = os.path.join(WORK, job["id"] + ".zip")
@@ -124,6 +124,11 @@ def api_start():
     }
     if cfg["game"]:  # 遊戲模式：單頁、渲染、保留 script、抓外部素材
         cfg.update(depth=0, max_pages=1, render=True, strip=False, external=True)
+    login = {"url": (d.get("login_url") or "").strip(), "user": (d.get("user") or "").strip(),
+             "password": d.get("password") or "", "cookie": (d.get("cookie") or "").strip()}
+    if login["url"] and not public_url(login["url"]):
+        return jsonify(error="登入頁網址無效或指向內網位址"), 400
+    cfg["login"] = login if any((login["user"], login["password"], login["cookie"])) else None
     jid = uuid.uuid4().hex
     job = {"id": jid, "status": "queued", "log": [], "stop": threading.Event(), "t": time.time()}
     JOBS[jid] = job
@@ -209,6 +214,7 @@ button:disabled{opacity:.5}
 pre{background:var(--card);border:1px solid var(--bd);border-radius:10px;padding:10px;height:260px;overflow:auto;
 font-size:12px;white-space:pre-wrap;word-break:break-all;margin-top:12px}
 [hidden]{display:none!important}
+details{margin:6px 0}summary{padding:8px 0;color:var(--mut)}
 #state{color:var(--mut);margin-top:8px}
 </style></head><body>
 <h1>整站下載器</h1>
@@ -219,6 +225,12 @@ font-size:12px;white-space:pre-wrap;word-break:break-all;margin-top:12px}
 <label class="c"><input id="render" type="checkbox" checked>用 Playwright 渲染（支援 JS 動態網站）</label>
 <label class="c"><input id="ext" type="checkbox" checked>下載外部網域素材（CDN／字型）</label>
 <label class="c"><input id="strip" type="checkbox" checked>渲染時移除 script（離線版較穩定）</label>
+<details><summary>需要登入？（選填）</summary>
+<input id="luser" type="text" placeholder="帳號" autocapitalize="off" autocomplete="off">
+<input id="lpass" type="password" placeholder="密碼（只用於這次任務，不會儲存）" autocomplete="off">
+<input id="lurl" type="text" inputmode="url" placeholder="登入頁網址（留空則用上面的網址）">
+<input id="lcookie" type="text" placeholder="或貼上 Cookie：name=value; name2=value2">
+</details>
 <label class="c"><input id="game" type="checkbox">HTML5 遊戲模式（等待載入、保留 script、掃描素材）</label>
 <div class="row"><div><small>遊戲載入等待秒數</small><input id="wait" type="number" value="30" min="5" max="120"></div></div>
 <button id="go" onclick="start()">開始下載</button>
@@ -237,12 +249,13 @@ async function start(){
   localStorage.setItem('pw',$('pass').value);
   $('log').textContent='';next=0;$('dl').hidden=true;
   const body={url:$('url').value.trim(),depth:+$('depth').value,max_pages:+$('maxp').value,
-    render:$('render').checked,external:$('ext').checked,strip:$('strip').checked,game:$('game').checked,wait:+$('wait').value};
+    render:$('render').checked,external:$('ext').checked,strip:$('strip').checked,game:$('game').checked,wait:+$('wait').value,
+    login_url:$('lurl').value,user:$('luser').value,password:$('lpass').value,cookie:$('lcookie').value};
   if(!body.url){alert('請輸入網址');return}
   const r=await fetch('/api/start',{method:'POST',headers:hdr(),body:JSON.stringify(body)});
   const j=await r.json();
   if(!r.ok){alert(j.error||'錯誤');return}
-  job=j.id;busy(true);poll();
+  job=j.id;$('lpass').value='';busy(true);poll();
 }
 async function stopJob(){await fetch('/api/stop/'+job,{method:'POST',headers:hdr()});$('state').textContent='停止中…'}
 async function poll(){

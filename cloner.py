@@ -53,7 +53,7 @@ EXT_RE = re.compile(
 
 class Cloner:
     def __init__(self, start, out, depth, max_pages, delay, external,
-                 render, strip_scripts, log, stop, validator=None, game=False, game_wait=30):
+                 render, strip_scripts, log, stop, validator=None, game=False, game_wait=30, login=None):
         self.start = urldefrag(start)[0]
         self.host = urlparse(self.start).netloc
         self.out, self.depth, self.max_pages = out, depth, max_pages
@@ -67,6 +67,7 @@ class Cloner:
         self.game, self.game_wait = game, game_wait
         self.bodies, self.scan_queue, self.scan_budget, self.quiet = {}, [], 1500, False
         self.s.headers["Referer"] = self.start
+        self.login = login or {}
 
     # ---------- helpers ----------
     def local_path(self, url, is_page=False):
@@ -219,6 +220,54 @@ class Cloner:
             except Exception:
                 pass
             page.wait_for_timeout(ms // 4)
+
+    def apply_login(self):
+        """套用 Cookie，或用 Playwright 自動填寫帳密登入（密碼只存在記憶體，不寫入日誌）"""
+        lg = self.login
+        pairs = [p.strip().split("=", 1) for p in (lg.get("cookie") or "").split(";") if "=" in p]
+        for n, v in pairs:  # 只綁定在目標網域，不會送到第三方 CDN
+            self.s.cookies.set(n.strip(), v.strip(), domain=self.host.split(":")[0])
+        if self.render and pairs:
+            self.ctx.add_cookies([{"name": n.strip(), "value": v.strip(), "url": self.start}
+                                  for n, v in pairs])
+            self.log("🍪 已套用 Cookie")
+        if not (lg.get("user") and lg.get("password")):
+            return
+        if not self.render:
+            self.log("⚠ 帳密自動登入需要 Playwright，已略過（可改貼 Cookie）")
+            return
+        page = self.ctx.new_page()
+        try:
+            self.log("🔐 嘗試登入…")
+            page.goto(lg.get("url") or self.start, wait_until="domcontentloaded", timeout=45000)
+            page.wait_for_timeout(1500)
+            pw = page.locator("input[type=password]:visible").first
+            if pw.count() == 0:
+                self.log("⚠ 找不到密碼欄位，請填入登入頁網址")
+                return
+            bad = "@type='password' or @type='hidden' or @type='checkbox' or @type='radio' or @type='submit' or @type='button'"
+            user = pw.locator(f"xpath=preceding::input[not({bad})][1]")
+            if user.count() == 0:
+                user = page.locator("input:visible").first
+            user.fill(lg["user"])
+            pw.fill(lg["password"])
+            pw.press("Enter")
+            try:
+                page.wait_for_load_state("networkidle", timeout=20000)
+            except Exception:
+                pass
+            page.wait_for_timeout(1500)
+            if page.locator("input[type=password]:visible").count() > 0:
+                self.log("⚠ 登入後仍看到密碼欄：可能帳密錯誤、需要驗證碼或雙重驗證")
+            else:
+                self.log("✔ 登入完成")
+            for ck in self.ctx.cookies():
+                self.s.cookies.set(ck["name"], ck["value"], domain=ck["domain"].lstrip("."),
+                                   path=ck.get("path", "/"))
+        except Exception as e:
+            self.log(f"⚠ 登入過程出錯：{type(e).__name__}")
+        finally:
+            page.close()
 
     def drain_scan(self):
         """從 JS/JSON/HTML 文字中找出引用的素材路徑並嘗試下載（不需要瀏覽器）"""
@@ -373,6 +422,8 @@ class Cloner:
                 if self.validator:
                     self.ctx.route("**/*", lambda route: route.continue_()
                                    if self.validator(route.request.url) else route.abort())
+            if self.login:
+                self.apply_login()
             self.crawl()
             self.log("— 下載素材並改寫連結 —")
             self.rewrite_pages()
