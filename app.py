@@ -3,6 +3,7 @@
 import hmac
 import ipaddress
 import os
+import queue
 import secrets
 import shutil
 import socket
@@ -17,6 +18,7 @@ from urllib.parse import urlparse
 from flask import Flask, Response, jsonify, request, send_file
 
 from cloner import Cloner
+from remote import RemoteSession
 
 app = Flask(__name__)
 
@@ -25,6 +27,7 @@ if not os.environ.get("ACCESS_PASSWORD"):
     print(f"[!] 未設定 ACCESS_PASSWORD，本次臨時密碼: {PASSWORD}", flush=True)
 MAX_PAGES_CAP = int(os.environ.get("MAX_PAGES_CAP", "100"))
 MAX_DEPTH_CAP = int(os.environ.get("MAX_DEPTH_CAP", "3"))
+REMOTE_MAX_MB = int(os.environ.get("REMOTE_MAX_MB", "500"))
 ALLOW_PRIVATE = os.environ.get("ALLOW_PRIVATE") == "1"  # 僅供本機測試
 WORK = os.path.join(tempfile.gettempdir(), "sitedl")
 os.makedirs(WORK, exist_ok=True)
@@ -69,11 +72,18 @@ def run_job(job, cfg):
         job["status"] = "running"
         out = os.path.join(WORK, job["id"])
         try:
-            c = Cloner(cfg["url"], out, cfg["depth"], cfg["max_pages"], 0.05 if cfg["game"] else 0.3, cfg["external"],
-                       cfg["render"], cfg["strip"], lambda m: job["log"].append(m),
-                       job["stop"], validator=public_url,
-                       game=cfg["game"], game_wait=cfg["wait"], login=cfg["login"],
-                       frame_cb=lambda b: job.__setitem__("frame", b))
+            if cfg["remote"]:
+                c = RemoteSession(cfg["url"], out, lambda m: job["log"].append(m), job["stop"], job["inbox"],
+                                  validator=public_url, frame_cb=lambda b: job.__setitem__("frame", b),
+                                  cur_cb=lambda u: job.__setitem__("cur", u),
+                                  activity=lambda: job["seen"], vw=cfg["vw"], vh=cfg["vh"],
+                                  cap_mb=REMOTE_MAX_MB)
+            else:
+                c = Cloner(cfg["url"], out, cfg["depth"], cfg["max_pages"], 0.05 if cfg["game"] else 0.3,
+                           cfg["external"], cfg["render"], cfg["strip"], lambda m: job["log"].append(m),
+                           job["stop"], validator=public_url,
+                           game=cfg["game"], game_wait=cfg["wait"], login=cfg["login"],
+                           frame_cb=lambda b: job.__setitem__("frame", b))
             c.run()
             z = os.path.join(out, c.host.replace(":", "_") + ".zip")
             final = os.path.join(WORK, job["id"] + ".zip")
@@ -122,6 +132,9 @@ def api_start():
         "strip": bool(d.get("strip", True)),
         "game": bool(d.get("game", False)),
         "wait": max(5, min(int(d.get("wait", 30)), 120)),
+        "remote": bool(d.get("remote", False)),
+        "vw": max(320, min(int(d.get("vw", 800)), 1920)),
+        "vh": max(320, min(int(d.get("vh", 1000)), 1920)),
     }
     if cfg["game"]:  # 遊戲模式：單頁、渲染、保留 script、抓外部素材
         cfg.update(depth=0, max_pages=1, render=True, strip=False, external=True)
@@ -131,7 +144,8 @@ def api_start():
         return jsonify(error="登入頁網址無效或指向內網位址"), 400
     cfg["login"] = login if any((login["user"], login["password"], login["cookie"])) else None
     jid = uuid.uuid4().hex
-    job = {"id": jid, "status": "queued", "log": [], "frame": None, "stop": threading.Event(), "t": time.time()}
+    job = {"id": jid, "status": "queued", "log": [], "frame": None, "stop": threading.Event(), "t": time.time(),
+           "remote": cfg["remote"], "inbox": queue.Queue(maxsize=200), "seen": time.time(), "cur": ""}
     JOBS[jid] = job
     threading.Thread(target=run_job, args=(job, cfg), daemon=True).start()
     return jsonify(id=jid)
@@ -145,7 +159,7 @@ def api_status(jid):
     if not j:
         return jsonify(error="任務不存在或已過期"), 404
     since = int(request.args.get("since", 0))
-    return jsonify(status=j["status"], log=j["log"][since:], next=len(j["log"]))
+    return jsonify(status=j["status"], log=j["log"][since:], next=len(j["log"]), cur=j["cur"])
 
 
 @app.get("/api/frame/<jid>")
@@ -153,9 +167,26 @@ def api_frame(jid):
     if not authed():
         return "", 401
     j = JOBS.get(jid)
+    if j:
+        j["seen"] = time.time()
     if not j or not j.get("frame"):
         return "", 204
     return Response(j["frame"], mimetype="image/jpeg", headers={"Cache-Control": "no-store"})
+
+
+@app.post("/api/input/<jid>")
+def api_input(jid):
+    if not authed():
+        return jsonify(error="密碼錯誤"), 401
+    j = JOBS.get(jid)
+    if not j or not j["remote"] or j["status"] != "running":
+        return jsonify(error="遠端瀏覽器未在執行"), 409
+    try:
+        j["inbox"].put_nowait(request.get_json(silent=True) or {})
+    except queue.Full:
+        return jsonify(error="操作太快"), 429
+    j["seen"] = time.time()
+    return jsonify(ok=True)
 
 
 @app.post("/api/stop/<jid>")
@@ -245,11 +276,23 @@ details{margin:6px 0}summary{padding:8px 0;color:var(--mut)}
 </details>
 <label class="c"><input id="game" type="checkbox">HTML5 遊戲模式（等待載入、保留 script、掃描素材）</label>
 <div class="row"><div><small>遊戲載入等待秒數</small><input id="wait" type="number" value="30" min="5" max="120"></div></div>
+<label class="c"><input id="remote" type="checkbox">遠端瀏覽器（手動操作畫面，同時錄下所有檔案）</label>
+<select id="vp" style="width:100%;padding:12px;font-size:16px;color:var(--fg);background:var(--card);border:1px solid var(--bd);border-radius:10px;margin-bottom:10px">
+<option value="480x860">遠端畫面：手機 480×860</option><option value="800x1000" selected>遠端畫面：平板 800×1000</option><option value="1280x720">遠端畫面：桌機 1280×720</option></select>
 <button id="go" onclick="start()">開始下載</button>
 <button id="stop" class="sec" onclick="stopJob()" disabled>停止</button>
 <div id="state"></div>
 <a id="dl" class="btn" hidden>下載 ZIP</a>
-<img id="live" hidden alt="即時畫面">
+<div id="rc" hidden>
+<div class="row"><button class="sec" onclick="send({t:'back'})">上一頁</button><button class="sec" onclick="send({t:'forward'})">下一頁</button><button class="sec" onclick="send({t:'reload'})">重新整理</button></div>
+<input id="addr" type="text" inputmode="url" autocapitalize="off" placeholder="網址" style="margin-top:10px">
+<button class="sec" style="margin-top:0" onclick="goAddr()">前往</button>
+</div>
+<img id="live" hidden alt="即時畫面" tabindex="0" style="touch-action:none;user-select:none;-webkit-user-select:none;outline:none">
+<div id="rk" hidden>
+<input id="kt" type="text" placeholder="要輸入到畫面的文字" autocomplete="off" style="margin-top:10px">
+<div class="row"><button onclick="sendText()">送出文字</button><button class="sec" onclick="key('Enter')">Enter</button><button class="sec" onclick="key('Backspace')">刪除</button><button class="sec" onclick="key('Tab')">Tab</button></div>
+</div>
 <pre id="log"></pre>
 <script>
 const $=id=>document.getElementById(id);
@@ -261,20 +304,45 @@ async function frame(){
     if(r.status===200){const u=URL.createObjectURL(await r.blob());$('live').src=u;$('live').hidden=false;
       if(fu)URL.revokeObjectURL(fu);fu=u}}catch(e){}
 }
+let rem=false,VW=800,VH=1000,chain=Promise.resolve(),acc=null,pd=null;
+const L=$('live');
+function send(ev){chain=chain.then(()=>fetch('/api/input/'+job,{method:'POST',headers:hdr(),body:JSON.stringify(ev)})).catch(()=>{})}
+function flush(){if(acc){send(Object.assign({t:'scroll'},acc));acc=null}}
+setInterval(flush,80);
+function key(k){send({t:'key',key:k})}
+function sendText(){const v=$('kt').value;if(v){send({t:'text',text:v});$('kt').value=''}}
+function goAddr(){send({t:'goto',url:$('addr').value.trim()})}
+function pt(e){const r=L.getBoundingClientRect();return{x:Math.round((e.clientX-r.left)/r.width*VW),y:Math.round((e.clientY-r.top)/r.height*VH)}}
+function addScroll(p,dx,dy){if(acc){acc.dx+=dx;acc.dy+=dy;acc.x=p.x;acc.y=p.y}else acc={x:p.x,y:p.y,dx:dx,dy:dy}}
+async function frameLoop(){while(rem&&job){await frame();await new Promise(r=>setTimeout(r,250))}}
+function remoteUI(on){rem=on;$('rc').hidden=$('rk').hidden=!on}
+L.addEventListener('pointerdown',e=>{if(!rem)return;L.focus();L.setPointerCapture(e.pointerId);
+  pd={sx:e.clientX,sy:e.clientY,lx:e.clientX,ly:e.clientY,moved:false};e.preventDefault()});
+L.addEventListener('pointermove',e=>{if(!pd)return;
+  if(Math.hypot(e.clientX-pd.sx,e.clientY-pd.sy)>8)pd.moved=true;
+  if(pd.moved){const k=VW/L.getBoundingClientRect().width;
+    addScroll(pt(e),Math.round((pd.lx-e.clientX)*k),Math.round((pd.ly-e.clientY)*k));pd.lx=e.clientX;pd.ly=e.clientY}});
+L.addEventListener('pointerup',e=>{if(!pd)return;if(!pd.moved){flush();send(Object.assign({t:'click'},pt(e)))}pd=null});
+L.addEventListener('pointercancel',()=>{pd=null});
+L.addEventListener('wheel',e=>{if(!rem)return;e.preventDefault();addScroll(pt(e),Math.round(e.deltaX),Math.round(e.deltaY))},{passive:false});
+L.addEventListener('keydown',e=>{if(!rem||e.ctrlKey||e.metaKey||e.altKey)return;
+  const sp=['Enter','Backspace','Tab','Escape','Delete','Home','End','PageUp','PageDown','ArrowUp','ArrowDown','ArrowLeft','ArrowRight'];
+  if(e.key.length===1||sp.includes(e.key)){send({t:'key',key:e.key});e.preventDefault()}});
 if('serviceWorker' in navigator)navigator.serviceWorker.register('/sw.js');
 const hdr=()=>({'Content-Type':'application/json','X-Pass':$('pass').value});
 function busy(b){$('go').disabled=b;$('stop').disabled=!b}
 async function start(){
   localStorage.setItem('pw',$('pass').value);
   $('log').textContent='';next=0;$('dl').hidden=true;$('live').hidden=true;
-  const body={url:$('url').value.trim(),depth:+$('depth').value,max_pages:+$('maxp').value,
+  const vp=$('vp').value.split('x');VW=+vp[0];VH=+vp[1];
+  const body={remote:$('remote').checked,vw:VW,vh:VH,url:$('url').value.trim(),depth:+$('depth').value,max_pages:+$('maxp').value,
     render:$('render').checked,external:$('ext').checked,strip:$('strip').checked,game:$('game').checked,wait:+$('wait').value,
     login_url:$('lurl').value,user:$('luser').value,password:$('lpass').value,cookie:$('lcookie').value};
   if(!body.url){alert('請輸入網址');return}
   const r=await fetch('/api/start',{method:'POST',headers:hdr(),body:JSON.stringify(body)});
   const j=await r.json();
   if(!r.ok){alert(j.error||'錯誤');return}
-  job=j.id;$('lpass').value='';busy(true);poll();
+  job=j.id;$('lpass').value='';busy(true);remoteUI($('remote').checked);poll();if(rem)frameLoop();
 }
 async function stopJob(){await fetch('/api/stop/'+job,{method:'POST',headers:hdr()});$('state').textContent='停止中…'}
 async function poll(){
@@ -283,10 +351,11 @@ async function poll(){
     if(!r.ok){$('state').textContent=j.error;busy(false);return}}
   catch(e){setTimeout(poll,2000);return}
   if(j.log.length){$('log').textContent+=j.log.join('\\n')+'\\n';$('log').scrollTop=1e9}
-  next=j.next;frame();
+  next=j.next;if(!rem)frame();
+  if(j.cur&&document.activeElement!==$('addr'))$('addr').value=j.cur;
   $('state').textContent={queued:'排隊中…',running:'下載中…',done:'完成 ✔',error:'失敗',stopped:'已停止'}[j.status]||j.status;
-  if(j.status==='done'){$('dl').href=`/api/download/${job}?p=${encodeURIComponent($('pass').value)}`;$('dl').hidden=false;busy(false);return}
-  if(j.status==='error'||j.status==='stopped'){busy(false);return}
+  if(j.status==='done'){remoteUI(false);$('dl').href=`/api/download/${job}?p=${encodeURIComponent($('pass').value)}`;$('dl').hidden=false;busy(false);return}
+  if(j.status==='error'||j.status==='stopped'){remoteUI(false);busy(false);return}
   setTimeout(poll,1000);
 }
 </script></body></html>"""
