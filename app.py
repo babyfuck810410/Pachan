@@ -90,7 +90,8 @@ def run_job(job, cfg):
                 c = RemoteSession(cfg["url"], out, lambda m: job["log"].append(m), job["stop"], job["inbox"],
                                   validator=public_url, frame_cb=lambda b: job.__setitem__("frame", b),
                                   cur_cb=lambda u: job.__setitem__("cur", u),
-                                  activity=lambda: job["seen"], vw=cfg["vw"], vh=cfg["vh"],
+                                  activity=lambda: job["seen"], tabs_cb=lambda t: job.__setitem__("tabs", t),
+                                  click_cb=lambda c: job.__setitem__("click", c), vw=cfg["vw"], vh=cfg["vh"],
                                   cap_mb=REMOTE_MAX_MB)
             else:
                 c = Cloner(cfg["url"], out, cfg["depth"], cfg["max_pages"], 0.05 if cfg["game"] else 0.3,
@@ -104,6 +105,9 @@ def run_job(job, cfg):
             shutil.move(z, final)
             job["zip"] = final
             job["name"] = c.host.replace(":", "_") + ".zip"
+            with open(final + ".name", "w", encoding="utf-8") as f:
+                f.write(job["name"])
+            job["t"] = time.time()
             job["status"] = "done"
         except Exception as e:
             job["log"].append(f"✗ {e}")
@@ -116,14 +120,32 @@ def janitor():
     while True:
         time.sleep(600)
         for jid, j in list(JOBS.items()):
+            if j["status"] in ("queued", "running"):
+                continue  # 執行中的任務不清理（t 是最後一次被網頁查詢的時間）
             if time.time() - j["t"] > 3600:
                 JOBS.pop(jid, None)
-                try:
-                    os.remove(os.path.join(WORK, jid + ".zip"))
-                except OSError:
-                    pass
+                for ext in (".zip", ".zip.name"):
+                    try:
+                        os.remove(os.path.join(WORK, jid + ext))
+                    except OSError:
+                        pass
 
 
+def restore():
+    """伺服器重啟後，把磁碟上已完成的 ZIP 還原成可下載的任務"""
+    now = time.time()
+    for fn in os.listdir(WORK):
+        p = os.path.join(WORK, fn)
+        if not (fn.endswith(".zip") and os.path.exists(p + ".name")) or now - os.path.getmtime(p) > 86400:
+            continue
+        jid = fn[:-4]
+        JOBS[jid] = {"id": jid, "status": "done", "log": ["（伺服器重啟後已還原此任務）"], "frame": None,
+                     "stop": threading.Event(), "t": now, "remote": False, "inbox": queue.Queue(),
+                     "seen": now, "cur": "", "tabs": [], "click": "", "zip": p,
+                     "name": open(p + ".name", encoding="utf-8").read().strip() or "site.zip"}
+
+
+restore()
 threading.Thread(target=janitor, daemon=True).start()
 
 
@@ -163,7 +185,7 @@ def api_start():
                 old["stop"].set()
     jid = uuid.uuid4().hex
     job = {"id": jid, "status": "queued", "log": [], "frame": None, "stop": threading.Event(), "t": time.time(),
-           "remote": cfg["remote"], "inbox": queue.Queue(maxsize=200), "seen": time.time(), "cur": ""}
+           "remote": cfg["remote"], "inbox": queue.Queue(maxsize=200), "seen": time.time(), "cur": "", "tabs": [], "click": ""}
     JOBS[jid] = job
     threading.Thread(target=run_job, args=(job, cfg), daemon=True).start()
     return jsonify(id=jid)
@@ -175,9 +197,10 @@ def api_status(jid):
         return jsonify(error="密碼錯誤"), 401
     j = JOBS.get(jid)
     if not j:
-        return jsonify(error="任務不存在或已過期"), 404
+        return jsonify(error="任務不存在：伺服器可能已重啟（常見原因是記憶體不足被系統終止），或任務已過期"), 404
+    j["t"] = time.time()
     since = int(request.args.get("since", 0))
-    return jsonify(status=j["status"], log=j["log"][since:], next=len(j["log"]), cur=j["cur"])
+    return jsonify(status=j["status"], log=j["log"][since:], next=len(j["log"]), cur=j["cur"], tabs=j["tabs"])
 
 
 @app.get("/api/frame/<jid>")
@@ -189,7 +212,7 @@ def api_frame(jid):
         j["seen"] = time.time()
     if not j or not j.get("frame"):
         return "", 204
-    return Response(j["frame"], mimetype="image/jpeg", headers={"Cache-Control": "no-store"})
+    return Response(j["frame"], mimetype="image/jpeg", headers={"Cache-Control": "no-store", "X-Click": j.get("click", "")})
 
 
 @app.post("/api/input/<jid>")
@@ -224,6 +247,7 @@ def api_download(jid):
     j = JOBS.get(jid)
     if not j or j.get("status") != "done":
         return "尚未完成或已過期", 404
+    j["t"] = time.time()
     return send_file(j["zip"], as_attachment=True, download_name=j["name"])
 
 
@@ -277,6 +301,12 @@ font-size:12px;white-space:pre-wrap;word-break:break-all;margin-top:12px}
 details{margin:6px 0}summary{padding:8px 0;color:var(--mut)}
 #live{width:100%;border-radius:10px;border:1px solid var(--bd);margin-top:12px;background:#000}
 #state{color:var(--mut);margin-top:8px}
+.rip{position:absolute;width:36px;height:36px;margin:-18px 0 0 -18px;border-radius:50%;border:3px solid;pointer-events:none;animation:rp .7s ease-out forwards}
+.rip.wait{border-color:#f59e0b}.rip.ok{border-color:#22c55e}
+@keyframes rp{from{transform:scale(.4);opacity:1}to{transform:scale(1.4);opacity:0}}
+@media(prefers-reduced-motion:reduce){.rip{animation-duration:.01s}}
+#tabs{display:flex;gap:8px;overflow-x:auto;margin-bottom:10px}
+#tabs button{width:auto;margin:0;padding:10px 14px;white-space:nowrap;flex:none}
 </style></head><body>
 <h1>整站下載器</h1>
 <input id="pass" type="password" placeholder="存取密碼" autocomplete="current-password">
@@ -302,11 +332,16 @@ details{margin:6px 0}summary{padding:8px 0;color:var(--mut)}
 <div id="state"></div>
 <a id="dl" class="btn" hidden>下載 ZIP</a>
 <div id="rc" hidden>
+<div id="tabs"></div>
 <div class="row"><button class="sec" onclick="send({t:'back'})">上一頁</button><button class="sec" onclick="send({t:'forward'})">下一頁</button><button class="sec" onclick="send({t:'reload'})">重新整理</button></div>
 <input id="addr" type="text" inputmode="url" autocapitalize="off" placeholder="網址" style="margin-top:10px">
 <button class="sec" style="margin-top:0" onclick="goAddr()">前往</button>
 </div>
+<div id="stage" style="position:relative;line-height:0">
 <img id="live" hidden alt="即時畫面" tabindex="0" style="touch-action:none;user-select:none;-webkit-user-select:none;outline:none">
+<svg id="cur" width="22" height="22" viewBox="0 0 22 22" style="position:absolute;display:none;pointer-events:none"><path d="M2 2 L2 17 L6 13 L9 20 L12 19 L9 12 L15 12 Z" fill="#fff" stroke="#000" stroke-width="1.5" stroke-linejoin="round"/></svg>
+</div>
+<div id="ck" style="color:var(--mut);font-size:13px;min-height:20px"></div>
 <div id="rk" hidden>
 <input id="kt" type="text" placeholder="要輸入到畫面的文字" autocomplete="off" style="margin-top:10px">
 <div class="row"><button onclick="sendText()">送出文字</button><button class="sec" onclick="key('Enter')">Enter</button><button class="sec" onclick="key('Backspace')">刪除</button><button class="sec" onclick="key('Tab')">Tab</button></div>
@@ -319,7 +354,7 @@ let job=null,next=0,fu=null;
 async function frame(){
   if(!job)return;
   try{const r=await fetch('/api/frame/'+job,{headers:{'X-Pass':$('pass').value}});
-    if(r.status===200){const u=URL.createObjectURL(await r.blob());$('live').src=u;$('live').hidden=false;
+    if(r.status===200){ack(r.headers.get('X-Click'));const u=URL.createObjectURL(await r.blob());$('live').src=u;$('live').hidden=false;
       if(fu)URL.revokeObjectURL(fu);fu=u}}catch(e){}
 }
 let rem=false,VW=800,VH=1000,chain=Promise.resolve(),acc=null,pd=null;
@@ -327,20 +362,36 @@ const L=$('live');
 function send(ev){chain=chain.then(()=>fetch('/api/input/'+job,{method:'POST',headers:hdr(),body:JSON.stringify(ev)})).catch(()=>{})}
 function flush(){if(acc){send(Object.assign({t:'scroll'},acc));acc=null}}
 setInterval(flush,80);
+let lastTabs='';
+function renderTabs(ts){const sig=JSON.stringify(ts);if(sig===lastTabs)return;lastTabs=sig;
+  const box=$('tabs');box.textContent='';
+  ts.forEach(t=>{let h='';try{h=new URL(t.url).host}catch(e){}
+    const b=document.createElement('button');b.className=t.on?'':'sec';b.textContent=h||'新分頁';
+    b.onclick=()=>{send({t:'tab',i:t.i});renderTabs(ts.map(x=>Object.assign({},x,{on:x.i===t.i})))};box.appendChild(b);
+    if(t.on&&ts.length>1){const x=document.createElement('button');x.className='sec';x.textContent='✕';
+      x.onclick=()=>send({t:'closetab',i:t.i});box.appendChild(x)}});
+  const n=document.createElement('button');n.className='sec';n.textContent='＋';n.onclick=()=>send({t:'newtab'});box.appendChild(n)}
+let ackN=0;
+function place(el,p){el.style.left=(L.offsetLeft+p.x/VW*L.clientWidth)+'px';el.style.top=(L.offsetTop+p.y/VH*L.clientHeight)+'px'}
+function showCur(p){const c=$('cur');c.style.display='block';place(c,p)}
+function ripple(p,ok){const r=document.createElement('div');r.className='rip '+(ok?'ok':'wait');place(r,p);$('stage').appendChild(r);setTimeout(()=>r.remove(),700)}
+function ack(h){if(!h)return;const a=h.split(',').map(Number);if(a[0]===ackN)return;ackN=a[0];
+  const p={x:a[1],y:a[2]};showCur(p);ripple(p,true);$('ck').textContent='✔ 伺服器已點擊 ('+a[1]+', '+a[2]+')'}
 function key(k){send({t:'key',key:k})}
 function sendText(){const v=$('kt').value;if(v){send({t:'text',text:v});$('kt').value=''}}
 function goAddr(){send({t:'goto',url:$('addr').value.trim()})}
 function pt(e){const r=L.getBoundingClientRect();return{x:Math.round((e.clientX-r.left)/r.width*VW),y:Math.round((e.clientY-r.top)/r.height*VH)}}
 function addScroll(p,dx,dy){if(acc){acc.dx+=dx;acc.dy+=dy;acc.x=p.x;acc.y=p.y}else acc={x:p.x,y:p.y,dx:dx,dy:dy}}
 async function frameLoop(){while(rem&&job){await frame();await new Promise(r=>setTimeout(r,250))}}
-function remoteUI(on){rem=on;$('rc').hidden=$('rk').hidden=!on}
+function remoteUI(on){rem=on;if(!on){$('cur').style.display='none';$('ck').textContent=''}$('rc').hidden=$('rk').hidden=!on}
 L.addEventListener('pointerdown',e=>{if(!rem)return;L.focus();L.setPointerCapture(e.pointerId);
   pd={sx:e.clientX,sy:e.clientY,lx:e.clientX,ly:e.clientY,moved:false};e.preventDefault()});
 L.addEventListener('pointermove',e=>{if(!pd)return;
   if(Math.hypot(e.clientX-pd.sx,e.clientY-pd.sy)>8)pd.moved=true;
+  showCur(pt(e));
   if(pd.moved){const k=VW/L.getBoundingClientRect().width;
     addScroll(pt(e),Math.round((pd.lx-e.clientX)*k),Math.round((pd.ly-e.clientY)*k));pd.lx=e.clientX;pd.ly=e.clientY}});
-L.addEventListener('pointerup',e=>{if(!pd)return;if(!pd.moved){flush();send(Object.assign({t:'click'},pt(e)))}pd=null});
+L.addEventListener('pointerup',e=>{if(!pd)return;if(!pd.moved){flush();const p=pt(e);showCur(p);ripple(p,false);$('ck').textContent='… 已送出點擊 ('+p.x+', '+p.y+')，等待伺服器確認';send(Object.assign({t:'click'},p))}pd=null});
 L.addEventListener('pointercancel',()=>{pd=null});
 L.addEventListener('wheel',e=>{if(!rem)return;e.preventDefault();addScroll(pt(e),Math.round(e.deltaX),Math.round(e.deltaY))},{passive:false});
 L.addEventListener('keydown',e=>{if(!rem||e.ctrlKey||e.metaKey||e.altKey)return;
@@ -366,10 +417,10 @@ async function stopJob(){await fetch('/api/stop/'+job,{method:'POST',headers:hdr
 async function poll(){
   let j;
   try{const r=await fetch(`/api/status/${job}?since=${next}`,{headers:hdr()});j=await r.json();
-    if(!r.ok){$('state').textContent=j.error;busy(false);return}}
+    if(!r.ok){remoteUI(false);$('state').textContent=j.error;busy(false);return}}
   catch(e){setTimeout(poll,2000);return}
   if(j.log.length){$('log').textContent+=j.log.join('\\n')+'\\n';$('log').scrollTop=1e9}
-  next=j.next;if(rem&&j.status==='running')$('rc').hidden=$('rk').hidden=false;if(!rem)frame();
+  next=j.next;if(rem&&j.status==='running'){$('rc').hidden=$('rk').hidden=false;renderTabs(j.tabs||[])}if(!rem)frame();
   if(j.cur&&document.activeElement!==$('addr'))$('addr').value=j.cur;
   $('state').textContent={queued:'排隊中…（前一個任務結束後才會開始，可按停止取消）',running:'下載中…',done:'完成 ✔',error:'失敗',stopped:'已停止'}[j.status]||j.status;
   if(j.status==='done'){remoteUI(false);$('dl').href=`/api/download/${job}?p=${encodeURIComponent($('pass').value)}`;$('dl').hidden=false;busy(false);return}

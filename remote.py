@@ -36,9 +36,11 @@ def clamp(v, lo, hi):
 
 class RemoteSession:
     def __init__(self, start, out, log, stop, inbox, validator=None, frame_cb=None, cur_cb=None,
-                 activity=None, vw=800, vh=1000, idle=300, hard=1800, cap_mb=500):
+                 activity=None, tabs_cb=None, click_cb=None, vw=800, vh=1000, idle=300, hard=1800, cap_mb=500):
         self.start, self.out, self.log, self.stop, self.inbox = start, out, log, stop, inbox
         self.validator, self.frame_cb, self.cur_cb = validator, frame_cb, cur_cb
+        self.tabs_cb, self.pages, self.pid = tabs_cb, {}, 0
+        self.click_cb, self.nclick = click_cb, 0
         self.activity = activity or (lambda: 0)
         self.vw, self.vh = clamp(vw, 320, 1920), clamp(vh, 320, 1920)
         self.idle, self.hard, self.cap = idle, hard, cap_mb * 1024 * 1024
@@ -108,6 +110,8 @@ class RemoteSession:
     # ---------- browser ----------
     def attach(self, page):
         self.page = page  # 新分頁／彈出視窗會成為目前操作的分頁
+        self.pid += 1
+        self.pages[self.pid] = page
         page.on("load", lambda: self.snapshot(page))
         self.start_cast(page)
 
@@ -121,9 +125,26 @@ class RemoteSession:
 
     def on_close(self, page):
         if self.page is page:
-            alive = [p for p in self.ctx.pages if not p.is_closed()]
+            alive = [p for p in self.ctx.pages if not p.is_closed() and p is not page]
             if alive:
                 self.page = alive[-1]
+        self.push_tabs()
+
+    def push_tabs(self):
+        if not self.tabs_cb:
+            return
+        try:
+            self.tabs_cb([{"i": i, "url": p.url, "on": p is self.page}
+                          for i, p in list(self.pages.items()) if not p.is_closed()])
+        except Exception:
+            pass
+
+    def switch(self, pg):
+        self.page = pg
+        pg.bring_to_front()
+        self.snap()  # screencast 只在畫面變動時推送，切換時先補一張
+        if self.cur_cb:
+            self.cur_cb(pg.url)
 
     def start_cast(self, page):
         """用 CDP screencast 讓瀏覽器主動推送畫面（比反覆截圖穩，重的遊戲頁面也行）"""
@@ -143,6 +164,15 @@ class RemoteSession:
                                               "maxHeight": self.vh, "everyNthFrame": 1})
         except Exception as e:
             self.log(f"⚠ 即時畫面串流啟動失敗，改用截圖 ({type(e).__name__})")
+
+    @staticmethod
+    def mem():
+        try:
+            cur = int(open("/sys/fs/cgroup/memory.current").read())
+            mx = open("/sys/fs/cgroup/memory.max").read().strip()
+            return f"{cur // 1048576} MB / " + (f"{int(mx) // 1048576} MB" if mx.isdigit() else "無上限")
+        except Exception:
+            return None
 
     def snap(self):
         """備援：長時間沒收到串流畫面時，主動截一張"""
@@ -170,10 +200,29 @@ class RemoteSession:
 
     def handle(self, ev):
         t, pg = ev.get("t"), self.page
+        if t in ("tab", "closetab"):
+            target = self.pages.get(clamp(ev.get("i"), 0, 10 ** 6))
+            if target and not target.is_closed():
+                self.ev(t, i=ev.get("i"))
+                if t == "tab":
+                    self.switch(target)
+                elif sum(1 for p in self.pages.values() if not p.is_closed()) > 1:
+                    target.close()
+                    self.switch(self.page)
+            self.push_tabs()
+            return
+        if t == "newtab":
+            self.ev(t)
+            self.ctx.new_page()  # attach() 會把它設為目前分頁
+            self.push_tabs()
+            return
         x, y = clamp(ev.get("x"), 0, self.vw), clamp(ev.get("y"), 0, self.vh)
         if t == "click":
             self.ev("click", x=x, y=y)
             pg.mouse.click(x, y)
+            self.nclick += 1  # 點擊真的執行完才回報，給網頁顯示「已確認」
+            if self.click_cb:
+                self.click_cb(f"{self.nclick},{x},{y}")
         elif t == "scroll":
             dx, dy = clamp(ev.get("dx", 0) + 5000, 0, 10000) - 5000, clamp(ev.get("dy", 0) + 5000, 0, 10000) - 5000
             self.ev("scroll", x=x, y=y, dx=dx, dy=dy)
@@ -200,7 +249,8 @@ class RemoteSession:
         from playwright.sync_api import sync_playwright
         pw = sync_playwright().start()
         try:
-            browser = pw.chromium.launch(args=["--disable-dev-shm-usage"])
+            browser = pw.chromium.launch(args=["--disable-dev-shm-usage", "--disable-extensions", "--disable-background-networking",
+                                                "--mute-audio"])
             self.ctx = browser.new_context(user_agent=UA, viewport={"width": self.vw, "height": self.vh})
             if self.validator:
                 self.ctx.route("**/*", lambda route: route.continue_()
@@ -210,7 +260,7 @@ class RemoteSession:
             self.ctx.new_page()
             self.log(f"🖥 遠端瀏覽器已啟動（{self.vw}×{self.vh}），點畫面操作；按「停止」結束並打包")
             self.goto(self.start)
-            last = 0
+            last = tabs_at = mem_at = 0
             while not self.stop.is_set():
                 now = time.time()
                 if now - self.t0 > self.hard:
@@ -231,6 +281,13 @@ class RemoteSession:
                         self.page.wait_for_timeout(100)  # 同時讓 Playwright 處理回應事件
                 except Exception as e:
                     self.log(f"⚠ 操作失敗 ({type(e).__name__})")
+                if time.time() - mem_at > 30:  # 定期回報記憶體，方便判斷是否因記憶體不足被系統終止
+                    mem_at = time.time()
+                    if self.mem():
+                        self.log(f"🧠 容器記憶體 {self.mem()}")
+                if time.time() - tabs_at > 1:
+                    self.push_tabs()
+                    tabs_at = time.time()
                 if time.time() - self.last_frame > 2 and time.time() - last > 2:
                     self.snap()
                     last = time.time()

@@ -80,3 +80,22 @@ cd site && python -m http.server 8080
 限制：同時只能一個任務；閒置 5 分鐘或總長 30 分鐘自動結束；錄製容量預設 500 MB（`REMOTE_MAX_MB`）。
 按鍵是「按下＋放開」，無法長按；WebSocket 訊息不會被錄下來。
 同樣有 SSRF 防護與密碼保護，請只用在你自己的網站或有權備份的內容。
+
+## 部署到 Google Cloud Run（有免費額度）
+1. 建立 Google Cloud 專案並啟用帳單（需要信用卡）。**先到「帳單 → 預算與快訊」設一個 US$1 的快訊**，
+   預算只會通知，不會自動停止花費。
+2. 開啟 Cloud Shell（網頁右上角 `>_`），選單 ⋮ → Upload 上傳這個 zip，然後：
+   ```
+   unzip site-downloader-web.zip && cd site-downloader-web
+   export ACCESS_PASSWORD='你的存取密碼'
+   bash deploy_cloudrun.sh
+   ```
+3. 完成後會印出 `https://….run.app` 網址，手機開啟即可。
+
+**重點**
+- 免費額度（CPU 一直配給模式）：每月 240,000 vCPU 秒、450,000 GiB 秒。預設 2 vCPU / 4 GiB 約可用 **31 小時／月**；
+  想用更久可改 `CPU=1 MEMORY=2Gi bash deploy_cloudrun.sh`（約 62 小時，但較吃力）。
+- 只要實例在跑就計時，最後一次操作後約 15 分鐘才會縮到 0。用完請按「停止」並下載 ZIP。
+- **實例縮到 0 或重啟後，暫存檔與任務紀錄都會消失**，所以務必在打包完成後立刻下載。
+- 暫存檔存在記憶體裡，`REMOTE_MAX_MB`（預設 400）加上 Chromium 不能超過容器記憶體。
+- 更新程式：改完再跑一次 `bash deploy_cloudrun.sh`。不用時可刪除服務：`gcloud run services delete site-downloader --region asia-east1`。
