@@ -1,0 +1,9 @@
+services:
+  - type: web
+    name: site-downloader
+    runtime: docker
+    plan: starter        # 免費方案記憶體較小，渲染模式可能崩潰；想試用可改成 free
+    healthCheckPath: /manifest.webmanifest
+    envVars:
+      - key: ACCESS_PASSWORD
+        generateValue: true   # 自動產生密碼，部署後在 Dashboard → Environment 查看
