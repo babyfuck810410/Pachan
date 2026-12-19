@@ -13,6 +13,7 @@ import threading
 import time
 import uuid
 import zlib
+from contextlib import contextmanager
 from urllib.parse import urlparse
 
 from flask import Flask, Response, jsonify, request, send_file
@@ -64,9 +65,22 @@ def png(size, rgb=(37, 99, 235)):
             + chunk(b"IDAT", zlib.compress(raw)) + chunk(b"IEND", b""))
 
 
-def run_job(job, cfg):
-    with LOCK:
+@contextmanager
+def slot(job):
+    """排隊取得執行權；排隊中按停止可立即取消"""
+    while not LOCK.acquire(timeout=1):
         if job["stop"].is_set():
+            yield False
+            return
+    try:
+        yield True
+    finally:
+        LOCK.release()
+
+
+def run_job(job, cfg):
+    with slot(job) as ok:
+        if not ok or job["stop"].is_set():
             job["status"] = "stopped"
             return
         job["status"] = "running"
@@ -143,6 +157,10 @@ def api_start():
     if login["url"] and not public_url(login["url"]):
         return jsonify(error="登入頁網址無效或指向內網位址"), 400
     cfg["login"] = login if any((login["user"], login["password"], login["cookie"])) else None
+    if cfg["remote"]:  # 單人工具：新的遠端瀏覽器會結束舊的遠端任務，避免卡在排隊
+        for old in JOBS.values():
+            if old["remote"] and old["status"] in ("queued", "running"):
+                old["stop"].set()
     jid = uuid.uuid4().hex
     job = {"id": jid, "status": "queued", "log": [], "frame": None, "stop": threading.Event(), "t": time.time(),
            "remote": cfg["remote"], "inbox": queue.Queue(maxsize=200), "seen": time.time(), "cur": ""}
@@ -342,7 +360,7 @@ async function start(){
   const r=await fetch('/api/start',{method:'POST',headers:hdr(),body:JSON.stringify(body)});
   const j=await r.json();
   if(!r.ok){alert(j.error||'錯誤');return}
-  job=j.id;$('lpass').value='';busy(true);remoteUI($('remote').checked);poll();if(rem)frameLoop();
+  job=j.id;$('lpass').value='';busy(true);rem=$('remote').checked;poll();if(rem)frameLoop();
 }
 async function stopJob(){await fetch('/api/stop/'+job,{method:'POST',headers:hdr()});$('state').textContent='停止中…'}
 async function poll(){
@@ -351,9 +369,9 @@ async function poll(){
     if(!r.ok){$('state').textContent=j.error;busy(false);return}}
   catch(e){setTimeout(poll,2000);return}
   if(j.log.length){$('log').textContent+=j.log.join('\\n')+'\\n';$('log').scrollTop=1e9}
-  next=j.next;if(!rem)frame();
+  next=j.next;if(rem&&j.status==='running')$('rc').hidden=$('rk').hidden=false;if(!rem)frame();
   if(j.cur&&document.activeElement!==$('addr'))$('addr').value=j.cur;
-  $('state').textContent={queued:'排隊中…',running:'下載中…',done:'完成 ✔',error:'失敗',stopped:'已停止'}[j.status]||j.status;
+  $('state').textContent={queued:'排隊中…（前一個任務結束後才會開始，可按停止取消）',running:'下載中…',done:'完成 ✔',error:'失敗',stopped:'已停止'}[j.status]||j.status;
   if(j.status==='done'){remoteUI(false);$('dl').href=`/api/download/${job}?p=${encodeURIComponent($('pass').value)}`;$('dl').hidden=false;busy(false);return}
   if(j.status==='error'||j.status==='stopped'){remoteUI(false);busy(false);return}
   setTimeout(poll,1000);
