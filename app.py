@@ -72,7 +72,8 @@ def run_job(job, cfg):
             c = Cloner(cfg["url"], out, cfg["depth"], cfg["max_pages"], 0.05 if cfg["game"] else 0.3, cfg["external"],
                        cfg["render"], cfg["strip"], lambda m: job["log"].append(m),
                        job["stop"], validator=public_url,
-                       game=cfg["game"], game_wait=cfg["wait"], login=cfg["login"])
+                       game=cfg["game"], game_wait=cfg["wait"], login=cfg["login"],
+                       frame_cb=lambda b: job.__setitem__("frame", b))
             c.run()
             z = os.path.join(out, c.host.replace(":", "_") + ".zip")
             final = os.path.join(WORK, job["id"] + ".zip")
@@ -130,7 +131,7 @@ def api_start():
         return jsonify(error="登入頁網址無效或指向內網位址"), 400
     cfg["login"] = login if any((login["user"], login["password"], login["cookie"])) else None
     jid = uuid.uuid4().hex
-    job = {"id": jid, "status": "queued", "log": [], "stop": threading.Event(), "t": time.time()}
+    job = {"id": jid, "status": "queued", "log": [], "frame": None, "stop": threading.Event(), "t": time.time()}
     JOBS[jid] = job
     threading.Thread(target=run_job, args=(job, cfg), daemon=True).start()
     return jsonify(id=jid)
@@ -145,6 +146,16 @@ def api_status(jid):
         return jsonify(error="任務不存在或已過期"), 404
     since = int(request.args.get("since", 0))
     return jsonify(status=j["status"], log=j["log"][since:], next=len(j["log"]))
+
+
+@app.get("/api/frame/<jid>")
+def api_frame(jid):
+    if not authed():
+        return "", 401
+    j = JOBS.get(jid)
+    if not j or not j.get("frame"):
+        return "", 204
+    return Response(j["frame"], mimetype="image/jpeg", headers={"Cache-Control": "no-store"})
 
 
 @app.post("/api/stop/<jid>")
@@ -215,6 +226,7 @@ pre{background:var(--card);border:1px solid var(--bd);border-radius:10px;padding
 font-size:12px;white-space:pre-wrap;word-break:break-all;margin-top:12px}
 [hidden]{display:none!important}
 details{margin:6px 0}summary{padding:8px 0;color:var(--mut)}
+#live{width:100%;border-radius:10px;border:1px solid var(--bd);margin-top:12px;background:#000}
 #state{color:var(--mut);margin-top:8px}
 </style></head><body>
 <h1>整站下載器</h1>
@@ -237,17 +249,24 @@ details{margin:6px 0}summary{padding:8px 0;color:var(--mut)}
 <button id="stop" class="sec" onclick="stopJob()" disabled>停止</button>
 <div id="state"></div>
 <a id="dl" class="btn" hidden>下載 ZIP</a>
+<img id="live" hidden alt="即時畫面">
 <pre id="log"></pre>
 <script>
 const $=id=>document.getElementById(id);
 $('pass').value=localStorage.getItem('pw')||'';
-let job=null,next=0;
+let job=null,next=0,fu=null;
+async function frame(){
+  if(!job)return;
+  try{const r=await fetch('/api/frame/'+job,{headers:{'X-Pass':$('pass').value}});
+    if(r.status===200){const u=URL.createObjectURL(await r.blob());$('live').src=u;$('live').hidden=false;
+      if(fu)URL.revokeObjectURL(fu);fu=u}}catch(e){}
+}
 if('serviceWorker' in navigator)navigator.serviceWorker.register('/sw.js');
 const hdr=()=>({'Content-Type':'application/json','X-Pass':$('pass').value});
 function busy(b){$('go').disabled=b;$('stop').disabled=!b}
 async function start(){
   localStorage.setItem('pw',$('pass').value);
-  $('log').textContent='';next=0;$('dl').hidden=true;
+  $('log').textContent='';next=0;$('dl').hidden=true;$('live').hidden=true;
   const body={url:$('url').value.trim(),depth:+$('depth').value,max_pages:+$('maxp').value,
     render:$('render').checked,external:$('ext').checked,strip:$('strip').checked,game:$('game').checked,wait:+$('wait').value,
     login_url:$('lurl').value,user:$('luser').value,password:$('lpass').value,cookie:$('lcookie').value};
@@ -264,7 +283,7 @@ async function poll(){
     if(!r.ok){$('state').textContent=j.error;busy(false);return}}
   catch(e){setTimeout(poll,2000);return}
   if(j.log.length){$('log').textContent+=j.log.join('\\n')+'\\n';$('log').scrollTop=1e9}
-  next=j.next;
+  next=j.next;frame();
   $('state').textContent={queued:'排隊中…',running:'下載中…',done:'完成 ✔',error:'失敗',stopped:'已停止'}[j.status]||j.status;
   if(j.status==='done'){$('dl').href=`/api/download/${job}?p=${encodeURIComponent($('pass').value)}`;$('dl').hidden=false;busy(false);return}
   if(j.status==='error'||j.status==='stopped'){busy(false);return}

@@ -53,7 +53,7 @@ EXT_RE = re.compile(
 
 class Cloner:
     def __init__(self, start, out, depth, max_pages, delay, external,
-                 render, strip_scripts, log, stop, validator=None, game=False, game_wait=30, login=None):
+                 render, strip_scripts, log, stop, validator=None, game=False, game_wait=30, login=None, frame_cb=None):
         self.start = urldefrag(start)[0]
         self.host = urlparse(self.start).netloc
         self.out, self.depth, self.max_pages = out, depth, max_pages
@@ -68,6 +68,7 @@ class Cloner:
         self.bodies, self.scan_queue, self.scan_budget, self.quiet = {}, [], 1500, False
         self.s.headers["Referer"] = self.start
         self.login = login or {}
+        self.frame_cb = frame_cb
 
     # ---------- helpers ----------
     def local_path(self, url, is_page=False):
@@ -185,6 +186,7 @@ class Cloner:
                 except Exception:
                     resp = page.goto(url, wait_until="domcontentloaded", timeout=45000)
             ctype = resp.headers.get("content-type", "") if resp else ""
+            self.snap(page)
             if "html" not in ctype:
                 return ctype, None, caps
             if self.game:
@@ -192,6 +194,7 @@ class Cloner:
             else:
                 page.evaluate(SCROLL_JS)
                 page.wait_for_timeout(800)
+                self.snap(page)
             html = page.content()
             for r in resps:
                 caps.append(r.url)
@@ -209,17 +212,35 @@ class Cloner:
         finally:
             page.close()
 
+    def snap(self, page):
+        """把目前畫面截圖送給網頁做即時預覽（失敗就略過）"""
+        if not self.frame_cb:
+            return
+        try:
+            self.frame_cb(page.screenshot(type="jpeg", quality=45, timeout=5000))
+        except Exception:
+            pass
+
     def play(self, page):
         ms = max(5, self.game_wait) * 1000
         vp = page.viewport_size or {"width": 1280, "height": 720}
         self.log(f"  ▶ 等待遊戲載入 {ms // 1000} 秒（會自動點擊畫面中央觸發開始）…")
-        page.wait_for_timeout(ms // 4)
+
+        def wait(total):
+            left = total
+            while left > 0 and not self.stop.is_set():
+                step = min(1000, left)
+                page.wait_for_timeout(step)
+                left -= step
+                self.snap(page)
+
+        wait(ms // 4)
         for _ in range(3):
             try:
                 page.mouse.click(vp["width"] / 2, vp["height"] / 2)
             except Exception:
                 pass
-            page.wait_for_timeout(ms // 4)
+            wait(ms // 4)
 
     def apply_login(self):
         """套用 Cookie，或用 Playwright 自動填寫帳密登入（密碼只存在記憶體，不寫入日誌）"""
@@ -241,6 +262,7 @@ class Cloner:
             self.log("🔐 嘗試登入…")
             page.goto(lg.get("url") or self.start, wait_until="domcontentloaded", timeout=45000)
             page.wait_for_timeout(1500)
+            self.snap(page)
             pw = page.locator("input[type=password]:visible").first
             if pw.count() == 0:
                 self.log("⚠ 找不到密碼欄位，請填入登入頁網址")
@@ -257,6 +279,7 @@ class Cloner:
             except Exception:
                 pass
             page.wait_for_timeout(1500)
+            self.snap(page)
             if page.locator("input[type=password]:visible").count() > 0:
                 self.log("⚠ 登入後仍看到密碼欄：可能帳密錯誤、需要驗證碼或雙重驗證")
             else:
